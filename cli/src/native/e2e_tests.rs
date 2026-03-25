@@ -9,6 +9,7 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::actions::{execute_command, DaemonState};
@@ -3338,4 +3339,189 @@ async fn e2e_headers_case_insensitive_no_duplicates() {
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);
+}
+
+// ---------------------------------------------------------------------------
+// CA certificate trust via --ca-cert (SPKI pinning)
+// ---------------------------------------------------------------------------
+
+/// Start a tiny HTTPS server using a self-signed CA and return (port, ca_cert_path, task_handle).
+/// The server responds with a minimal HTML page containing `<title>CA Test OK</title>`.
+async fn start_test_https_server() -> (
+    u16,
+    std::path::PathBuf,
+    tokio::task::JoinHandle<()>,
+) {
+    use rcgen::{CertificateParams, KeyPair};
+    use rustls::ServerConfig;
+    use tokio_rustls::TlsAcceptor;
+
+    // Ensure a crypto provider is installed (ring, via the dev-dependency feature)
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // Generate a self-signed CA certificate
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(&[] as &[String]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    // Generate a server certificate signed by the CA, valid for localhost
+    let server_key = KeyPair::generate().unwrap();
+    let mut server_params =
+        CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    server_params.is_ca = rcgen::IsCa::NoCa;
+    let server_cert = server_params
+        .signed_by(&server_key, &ca_cert, &ca_key)
+        .unwrap();
+
+    // Write CA cert to a temp file so Chrome can use it via --ca-cert
+    let tmp_dir = std::env::temp_dir().join(format!("agent-browser-ca-e2e-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let ca_pem_path = tmp_dir.join("ca.crt");
+    std::fs::write(&ca_pem_path, ca_cert.pem()).unwrap();
+
+    // Build rustls server config
+    let server_cert_der = rustls_pki_types::CertificateDer::from(server_cert.der().to_vec());
+    let ca_cert_der = rustls_pki_types::CertificateDer::from(ca_cert.der().to_vec());
+    let private_key = rustls_pki_types::PrivateKeyDer::try_from(server_key.serialize_der())
+        .unwrap();
+
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![server_cert_der, ca_cert_der], private_key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+
+    // Bind to a random port
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let handle = tokio::spawn(async move {
+        // Serve connections until the task is dropped/aborted
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls_stream) = acceptor.accept(stream).await {
+                    // Read the HTTP request (we don't need to parse it)
+                    let mut buf = vec![0u8; 4096];
+                    let _ = tokio::io::AsyncReadExt::read(&mut tls_stream, &mut buf).await;
+
+                    let body = "<html><head><title>CA Test OK</title></head><body>OK</body></html>";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut tls_stream, response.as_bytes()).await;
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls_stream).await;
+                }
+            });
+        }
+    });
+
+    (port, ca_pem_path, handle)
+}
+
+/// Tests that launching Chrome with `caCert` allows navigating to an HTTPS
+/// server whose certificate is signed by the specified CA, without any
+/// certificate errors.
+#[tokio::test]
+#[ignore]
+async fn e2e_ca_cert_trusts_custom_ca() {
+    let (port, ca_pem_path, server_handle) = start_test_https_server().await;
+
+    let mut state = DaemonState::new();
+
+    // Launch Chrome with the CA cert
+    let resp = execute_command(
+        &json!({
+            "id": "1",
+            "action": "launch",
+            "headless": true,
+            "caCert": ca_pem_path.to_str().unwrap(),
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // Navigate to our self-signed HTTPS server
+    let resp = execute_command(
+        &json!({
+            "id": "2",
+            "action": "navigate",
+            "url": format!("https://localhost:{}", port),
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["title"], "CA Test OK",
+        "Chrome should trust the CA and load the page"
+    );
+
+    // Close
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(ca_pem_path.parent().unwrap());
+}
+
+/// Tests that without `caCert`, Chrome rejects the self-signed HTTPS server.
+/// Navigation should fail or produce a certificate error page (not title "CA Test OK").
+#[tokio::test]
+#[ignore]
+async fn e2e_ca_cert_rejects_without_ca() {
+    let (port, ca_pem_path, server_handle) = start_test_https_server().await;
+
+    let mut state = DaemonState::new();
+
+    // Launch Chrome WITHOUT the CA cert
+    let resp = execute_command(
+        &json!({
+            "id": "1",
+            "action": "launch",
+            "headless": true,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // Navigate — should fail or produce an error page, not "CA Test OK"
+    let resp = execute_command(
+        &json!({
+            "id": "2",
+            "action": "navigate",
+            "url": format!("https://localhost:{}", port),
+        }),
+        &mut state,
+    )
+    .await;
+
+    // The navigate may return an error response (no "data") or succeed with
+    // Chrome's certificate error page. Either way the title must NOT be
+    // "CA Test OK" — proving the self-signed cert was rejected.
+    let title = resp
+        .get("data")
+        .and_then(|d| d.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert_ne!(
+        title, "CA Test OK",
+        "Chrome should NOT trust the self-signed server without --ca-cert"
+    );
+
+    // Close
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(ca_pem_path.parent().unwrap());
 }

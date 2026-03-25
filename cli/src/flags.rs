@@ -69,6 +69,7 @@ pub struct Config {
     pub provider: Option<String>,
     pub device: Option<String>,
     pub ignore_https_errors: Option<bool>,
+    pub ca_cert: Option<String>,
     pub allow_file_access: Option<bool>,
     pub cdp: Option<String>,
     pub auto_connect: Option<bool>,
@@ -114,6 +115,7 @@ impl Config {
             provider: other.provider.or(self.provider),
             device: other.device.or(self.device),
             ignore_https_errors: other.ignore_https_errors.or(self.ignore_https_errors),
+            ca_cert: other.ca_cert.or(self.ca_cert),
             allow_file_access: other.allow_file_access.or(self.allow_file_access),
             cdp: other.cdp.or(self.cdp),
             auto_connect: other.auto_connect.or(self.auto_connect),
@@ -217,6 +219,7 @@ fn extract_config_path(args: &[String]) -> Option<Option<String>> {
         "--screenshot-quality",
         "--screenshot-format",
         "--idle-timeout",
+        "--ca-cert",
     ];
     let mut i = 0;
     while i < args.len() {
@@ -280,6 +283,7 @@ pub struct Flags {
     pub user_agent: Option<String>,
     pub provider: Option<String>,
     pub ignore_https_errors: bool,
+    pub ca_cert: Option<String>,
     pub allow_file_access: bool,
     pub device: Option<String>,
     pub auto_connect: bool,
@@ -374,6 +378,7 @@ pub fn parse_flags(args: &[String]) -> Flags {
         provider: env::var("AGENT_BROWSER_PROVIDER").ok().or(config.provider),
         ignore_https_errors: env_var_is_truthy("AGENT_BROWSER_IGNORE_HTTPS_ERRORS")
             || config.ignore_https_errors.unwrap_or(false),
+        ca_cert: env::var("AGENT_BROWSER_CA_CERT").ok().or(config.ca_cert),
         allow_file_access: env_var_is_truthy("AGENT_BROWSER_ALLOW_FILE_ACCESS")
             || config.allow_file_access.unwrap_or(false),
         device: env::var("AGENT_BROWSER_IOS_DEVICE").ok().or(config.device),
@@ -568,6 +573,12 @@ pub fn parse_flags(args: &[String]) -> Flags {
                     i += 1;
                 }
             }
+            "--ca-cert" => {
+                if let Some(s) = args.get(i + 1) {
+                    flags.ca_cert = Some(s.clone());
+                    i += 1;
+                }
+            }
             "--allow-file-access" => {
                 let (val, consumed) = parse_bool_arg(args, i);
                 flags.allow_file_access = val;
@@ -759,6 +770,7 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
         "--screenshot-quality",
         "--screenshot-format",
         "--idle-timeout",
+        "--ca-cert",
     ];
 
     let mut i = 0;
@@ -1036,6 +1048,7 @@ mod tests {
             "provider": "ios",
             "device": "iPhone 15",
             "ignoreHttpsErrors": true,
+            "caCert": "/etc/proxy/ca.crt",
             "allowFileAccess": true,
             "cdp": "9222",
             "autoConnect": true,
@@ -1061,6 +1074,7 @@ mod tests {
         assert_eq!(config.provider.as_deref(), Some("ios"));
         assert_eq!(config.device.as_deref(), Some("iPhone 15"));
         assert_eq!(config.ignore_https_errors, Some(true));
+        assert_eq!(config.ca_cert.as_deref(), Some("/etc/proxy/ca.crt"));
         assert_eq!(config.allow_file_access, Some(true));
         assert_eq!(config.cdp.as_deref(), Some("9222"));
         assert_eq!(config.auto_connect, Some(true));
@@ -1307,6 +1321,36 @@ mod tests {
     }
 
     #[test]
+    fn test_ca_cert_flag() {
+        let flags = parse_flags(&args("--ca-cert /etc/proxy/ca.crt open example.com"));
+        assert_eq!(flags.ca_cert.as_deref(), Some("/etc/proxy/ca.crt"));
+    }
+
+    #[test]
+    fn test_ca_cert_flag_not_set() {
+        let _guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_CA_CERT"]);
+        _guard.remove("AGENT_BROWSER_CA_CERT");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(flags.ca_cert.is_none());
+    }
+
+    #[test]
+    fn test_ca_cert_env_var() {
+        let _guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_CA_CERT"]);
+        _guard.set("AGENT_BROWSER_CA_CERT", "/tmp/ca.pem");
+        let flags = parse_flags(&args("open example.com"));
+        assert_eq!(flags.ca_cert.as_deref(), Some("/tmp/ca.pem"));
+    }
+
+    #[test]
+    fn test_ca_cert_cli_overrides_env() {
+        let _guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_CA_CERT"]);
+        _guard.set("AGENT_BROWSER_CA_CERT", "/tmp/env-ca.pem");
+        let flags = parse_flags(&args("--ca-cert /tmp/cli-ca.pem open example.com"));
+        assert_eq!(flags.ca_cert.as_deref(), Some("/tmp/cli-ca.pem"));
+    }
+
+    #[test]
     fn test_allow_file_access_false() {
         let flags = parse_flags(&args("--allow-file-access false open"));
         assert!(!flags.allow_file_access);
@@ -1329,6 +1373,33 @@ mod tests {
     fn test_clean_args_removes_bare_bool_flag() {
         let cleaned = clean_args(&args("--headed --debug open example.com"));
         assert_eq!(cleaned, vec!["open", "example.com"]);
+    }
+
+    // === Config merge tests ===
+
+    #[test]
+    fn test_config_merge_ca_cert_project_overrides_user() {
+        let user = Config {
+            ca_cert: Some("/user/ca.crt".to_string()),
+            ..Config::default()
+        };
+        let project = Config {
+            ca_cert: Some("/project/ca.crt".to_string()),
+            ..Config::default()
+        };
+        let merged = user.merge(project);
+        assert_eq!(merged.ca_cert.as_deref(), Some("/project/ca.crt"));
+    }
+
+    #[test]
+    fn test_config_merge_ca_cert_falls_back_to_user() {
+        let user = Config {
+            ca_cert: Some("/user/ca.crt".to_string()),
+            ..Config::default()
+        };
+        let project = Config::default();
+        let merged = user.merge(project);
+        assert_eq!(merged.ca_cert.as_deref(), Some("/user/ca.crt"));
     }
 
     // === Extensions merge tests ===

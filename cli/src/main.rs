@@ -382,6 +382,7 @@ fn main() {
         proxy_username: proxy_username.as_deref(),
         proxy_password: proxy_password.as_deref(),
         ignore_https_errors: flags.ignore_https_errors,
+        ca_cert: flags.ca_cert.as_deref(),
         allow_file_access: flags.allow_file_access,
         profile: flags.profile.as_deref(),
         state: flags.state.as_deref(),

@@ -1,3 +1,5 @@
+use base64::Engine;
+use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -76,6 +78,7 @@ pub struct LaunchOptions {
     pub storage_state: Option<String>,
     pub user_agent: Option<String>,
     pub ignore_https_errors: bool,
+    pub ca_cert: Option<String>,
     pub color_scheme: Option<String>,
     pub download_path: Option<String>,
 }
@@ -96,6 +99,7 @@ impl Default for LaunchOptions {
             storage_state: None,
             user_agent: None,
             ignore_https_errors: false,
+            ca_cert: None,
             color_scheme: None,
             download_path: None,
         }
@@ -188,6 +192,14 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         args.push("--window-size=1280,720".to_string());
     }
 
+    if let Some(ref ca_cert_path) = options.ca_cert {
+        let spki_hash = compute_spki_hash(ca_cert_path)?;
+        args.push(format!(
+            "--ignore-certificate-errors-spki-list={}",
+            spki_hash
+        ));
+    }
+
     args.extend(options.args.iter().cloned());
 
     if should_disable_sandbox(&args) {
@@ -203,6 +215,33 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         user_data_dir,
         temp_user_data_dir,
     })
+}
+
+// ---------------------------------------------------------------------------
+// SPKI hash computation for --ca-cert
+// ---------------------------------------------------------------------------
+
+/// Compute the base64-encoded SHA-256 hash of the SubjectPublicKeyInfo (SPKI)
+/// from a PEM-encoded certificate file. This hash is used with Chromium's
+/// `--ignore-certificate-errors-spki-list` flag to trust a specific CA.
+fn compute_spki_hash(cert_path: &str) -> Result<String, String> {
+    use x509_cert::der::{DecodePem, Encode};
+    use x509_cert::Certificate;
+
+    let pem_data = std::fs::read_to_string(cert_path)
+        .map_err(|e| format!("Failed to read CA cert {}: {}", cert_path, e))?;
+
+    let cert = Certificate::from_pem(&pem_data)
+        .map_err(|e| format!("Failed to parse certificate from {}: {}", cert_path, e))?;
+
+    let spki_der = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .to_der()
+        .map_err(|e| format!("Failed to encode SPKI from {}: {}", cert_path, e))?;
+
+    let hash = Sha256::digest(&spki_der);
+    Ok(base64::engine::general_purpose::STANDARD.encode(hash))
 }
 
 pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
@@ -999,6 +1038,105 @@ mod tests {
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    // Test certificate generated with:
+    //   openssl req -x509 -newkey rsa:2048 -keyout /dev/null -out cert.pem \
+    //     -days 36500 -nodes -subj '/CN=Test CA'
+    // Expected SPKI hash computed with:
+    //   openssl x509 -in cert.pem -pubkey -noout | \
+    //     openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
+    const TEST_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIDBTCCAe2gAwIBAgIUQsVRzewgC76h8N9eCp+GgtKR5G0wDQYJKoZIhvcNAQEL\n\
+BQAwEjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNjAzMjUwMDIzNTZaFw0yNjAzMjYw\n\
+MDIzNTZaMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IB\n\
+DwAwggEKAoIBAQCw3IO30leksJYWaovAVY4OaQIJdqr8nNA/grKz46HlL25xegAz\n\
+slJaFNUPuftwaFhHG/rpal9/m2tnRepYClZN8RYSd7zZlK320zK9ddAQmTvmIie+\n\
+jlD/v5r5Nz0s2HiK8NwiQlY+ftDX3x5kb7Vl1vQp6T7utcGKNcCV4KKMGj9Foupk\n\
+Qk0iXVhuI3oHICPA+zK+oR5yPjfsqRzQIa28le7QFyzQAJ8WYdDt4RbXHLbESaBg\n\
+hFCTOHE2G3JGyWneI7BaQjymMm3oYOdKM7JMxmOK8Z5C6oGDlo6CktELflbIkMuo\n\
+vBV/g+ZV7Hi1YiBurn3pclclHldaKX8pVNeDAgMBAAGjUzBRMB0GA1UdDgQWBBRp\n\
+tuSkkC3UBDi/5gKHlf8/xq8BfDAfBgNVHSMEGDAWgBRptuSkkC3UBDi/5gKHlf8/\n\
+xq8BfDAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQCwUFUPzpUo\n\
+mdelmc/z4eyWwM5I6qQZwxYgacub0csrCDvRl1a0pX856B6d3d0gdQ2VT14y8Exx\n\
+DBGFIpi++r+7vvzrrBotvNWLGoYJc4U2sourxC8uBNPoUmgZzfOejPOqh3VvVAqp\n\
+owiVGJpFR6z/32CY3mMJeJqKOqAbHbomflCY81f95vS0GJ14oSpdvae5tS4Z9HXJ\n\
+fmsmyKwtJ7ZoBjWVynWMTsf21ZJt6WYlC0IElZuqVJ+R/1yY9ZGxt0riAqL4SNMn\n\
+bgG/Cz+3OYfdplFAVfdgTttKeS6lyPNhvQHS95uF125JKxNoDdbg4OMZOiUkgPsO\n\
+vAii991HzFCx\n\
+-----END CERTIFICATE-----";
+
+    const TEST_SPKI_HASH: &str = "kirq2ex4wfTTiW1UY+qr/rryJ62HlJHzQBTEu83LzzE=";
+
+    #[test]
+    fn test_compute_spki_hash() {
+        let dir = std::env::temp_dir().join("agent-browser-test-ca-cert");
+        std::fs::write(&dir, TEST_PEM).unwrap();
+        let hash = compute_spki_hash(dir.to_str().unwrap()).unwrap();
+        assert_eq!(hash, TEST_SPKI_HASH);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn test_compute_spki_hash_file_not_found() {
+        let result = compute_spki_hash("/nonexistent/ca.pem");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Failed to read"));
+    }
+
+    #[test]
+    fn test_compute_spki_hash_invalid_pem() {
+        let dir = std::env::temp_dir().join("agent-browser-test-bad-cert");
+        std::fs::write(&dir, "not a certificate").unwrap();
+        let result = compute_spki_hash(dir.to_str().unwrap());
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Failed to parse"));
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn test_build_args_ca_cert_adds_spki_list() {
+        let cert_path = std::env::temp_dir().join("agent-browser-test-build-ca");
+        std::fs::write(&cert_path, TEST_PEM).unwrap();
+        let opts = LaunchOptions {
+            ca_cert: Some(cert_path.to_str().unwrap().to_string()),
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        let spki_arg = result
+            .args
+            .iter()
+            .find(|a| a.starts_with("--ignore-certificate-errors-spki-list="))
+            .expect("should have --ignore-certificate-errors-spki-list arg");
+        assert!(spki_arg.contains(TEST_SPKI_HASH));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_file(&cert_path);
+    }
+
+    #[test]
+    fn test_build_args_ca_cert_none_no_spki_arg() {
+        let opts = LaunchOptions::default();
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(
+            !result.args.iter().any(|a| a.contains("--ignore-certificate-errors-spki-list")),
+            "should not have SPKI arg when ca_cert is None"
+        );
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_ca_cert_bad_path_returns_error() {
+        let opts = LaunchOptions {
+            ca_cert: Some("/nonexistent/ca.pem".to_string()),
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts);
+        assert!(result.is_err());
     }
 
     #[test]
